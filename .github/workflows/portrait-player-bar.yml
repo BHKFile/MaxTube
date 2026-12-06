@@ -1,0 +1,35 @@
+name: Build MaxTube portrait player patch
+
+on:
+  push:
+    branches:
+      - fix/portrait-player-bar-21.47.6
+    paths:
+      - .github/workflows/portrait-player-bar.yml
+      - patches/PortraitPlayerBar.m
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Compile the arm64 iPhone patch
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 \
+            -fobjc-arc -Wall -Wextra -Werror -Wno-error=deprecated-declarations -Os -dynamiclib \
+            -framework Foundation -framework UIKit -framework CoreGraphics \
+            -install_name @rpath/PortraitPlayerBar.dylib \
+            patches/PortraitPlayerBar.m -o PortraitPlayerBar.dylib
+          test "$(xcrun lipo -archs PortraitPlayerBar.dylib)" = 'arm64'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: maxtube-portrait-player-patch
+          path: PortraitPlayerBar.dylib
+          if-no-files-found: error
