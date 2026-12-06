@@ -1,58 +1,91 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 
-@interface UIView (MaxTubePlayerOverlay)
+@interface UIView (MaxTubePlayerLayout)
 - (int)playerViewLayout;
-- (CGRect)videoRect;
-- (BOOL)isPlayerRenderingFrameAdjustedForEngagementPanel;
-- (CGRect)playerBarFrameForPlayerBarHeight:(CGFloat)height;
+- (UIView *)playerBar;
+- (UIView *)renderingView;
 @end
 
 // YouTube 21.47.6 uses layout 2 for the small player on the watch page.
 static const int SmallWatchPlayerLayout = 2;
-static CGRect (*originalPlayerBarFrame)(UIView *, SEL, CGFloat);
+static Class playerOverlayClass;
+static Class playerViewClass;
+static void (*originalSetFrame)(UIView *, SEL, CGRect);
 
-static CGRect portraitPlayerBarFrame(UIView *overlay, SEL selector, CGFloat height) {
-    CGRect frame = originalPlayerBarFrame(overlay, selector, height);
-    UIWindowScene *scene = overlay.window.windowScene;
-    if (scene.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPhone ||
-        !UIInterfaceOrientationIsPortrait(scene.interfaceOrientation) ||
-        [overlay playerViewLayout] != SmallWatchPlayerLayout ||
-        [overlay isPlayerRenderingFrameAdjustedForEngagementPanel] ||
-        CGRectIsEmpty(frame)) {
-        return frame;
-    }
+static UIView *ancestorView(UIView *view, Class viewClass) {
+    for (; view && ![view isKindOfClass:viewClass]; view = view.superview) {}
+    return view;
+}
 
+static CGRect visibleVideoBounds(UIView *overlay) {
     CGRect bounds = overlay.bounds;
-    CGRect video = CGRectIntersection(bounds, [overlay videoRect]);
-    if (CGRectIsEmpty(video) || CGRectGetWidth(video) < 0.9 * CGRectGetWidth(bounds)) {
-        return frame;
+    UIView *player = ancestorView(overlay.superview, playerViewClass);
+    UIView *renderer = [player renderingView];
+    if (renderer.window && renderer.window == overlay.window && !CGRectIsEmpty(renderer.bounds)) {
+        return CGRectIntersection(bounds, [overlay convertRect:renderer.bounds fromView:renderer]);
+    }
+    // The full-width watch overlay is the viewport before its renderer is attached.
+    CGFloat width = CGRectGetWidth(bounds);
+    CGFloat height = CGRectGetHeight(bounds);
+    return width >= 1.2 * height && width <= 3 * height ? bounds : CGRectNull;
+}
+
+static void setPortraitPlayerBarFrame(UIView *bar, SEL selector, CGRect frame) {
+    UIView *container = bar.superview;
+    UIView *overlay = ancestorView(container, playerOverlayClass);
+    UIWindow *window = overlay.window;
+    if (!window || [overlay playerBar] != bar ||
+        UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone ||
+        CGRectGetWidth(window.bounds) >= CGRectGetHeight(window.bounds) ||
+        [overlay playerViewLayout] != SmallWatchPlayerLayout ||
+        CGRectIsEmpty(frame)) {
+        originalSetFrame(bar, selector, frame);
+        return;
     }
 
-    // Keep normal spacing and only correct a bar visibly inside the video.
-    CGFloat gap = CGRectGetMaxY(video) - CGRectGetMaxY(frame);
-    if (gap >= 16 && gap < 0.5 * CGRectGetHeight(video)) {
-        frame.origin.y += gap;
+    CGRect video = visibleVideoBounds(overlay);
+    if (!CGRectIsEmpty(video)) {
+        video = [container convertRect:video fromView:overlay];
     }
-    return frame;
+    CGFloat gap = CGRectGetMaxY(video) - CGRectGetMaxY(frame);
+    BOOL correct = !CGRectIsEmpty(video) && gap >= 28 && gap < 0.5 * CGRectGetHeight(video);
+    static BOOL loggedWatchLayout;
+    if (!loggedWatchLayout && !CGRectIsEmpty(video)) {
+        loggedWatchLayout = YES;
+        os_log(OS_LOG_DEFAULT, "[MaxTube PlayerBar v2] portrait watch layout: gap=%{public}.1f pt", gap);
+    }
+    if (correct) {
+        frame.origin.y += gap;
+        static BOOL loggedCorrection;
+        if (!loggedCorrection) {
+            loggedCorrection = YES;
+            os_log(OS_LOG_DEFAULT, "[MaxTube PlayerBar v2] corrected by %{public}.1f pt", gap);
+        }
+    }
+    originalSetFrame(bar, selector, frame);
 }
 
 __attribute__((constructor)) static void installPortraitPlayerBarFix(void) {
-    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    if (![version isEqualToString:@"21.47.6"]) {
-        return;
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        playerOverlayClass = objc_getClass("YTMainAppVideoPlayerOverlayView");
+        playerViewClass = objc_getClass("YTPlayerView");
+        Class barClass = objc_getClass("YTInlinePlayerBarContainerView");
+        SEL selector = @selector(setFrame:);
+        Method method = class_getInstanceMethod(barClass, selector);
+        if (!method || !class_getInstanceMethod(playerOverlayClass, @selector(playerViewLayout)) ||
+            !class_getInstanceMethod(playerOverlayClass, @selector(playerBar)) ||
+            !class_getInstanceMethod(playerViewClass, @selector(renderingView))) {
+            os_log_error(OS_LOG_DEFAULT, "[MaxTube PlayerBar v2] expected YouTube view classes are unavailable");
+            return;
+        }
 
-    Class overlay = NSClassFromString(@"YTMainAppVideoPlayerOverlayView");
-    SEL selector = @selector(playerBarFrameForPlayerBarHeight:);
-    Method method = class_getInstanceMethod(overlay, selector);
-    if (!method ||
-        !class_getInstanceMethod(overlay, @selector(playerViewLayout)) ||
-        !class_getInstanceMethod(overlay, @selector(videoRect)) ||
-        !class_getInstanceMethod(overlay, @selector(isPlayerRenderingFrameAdjustedForEngagementPanel))) {
-        return;
-    }
-
-    originalPlayerBarFrame = (typeof(originalPlayerBarFrame))method_getImplementation(method);
-    method_setImplementation(method, (IMP)portraitPlayerBarFrame);
+        originalSetFrame = (typeof(originalSetFrame))method_getImplementation(method);
+        IMP replacement = (IMP)setPortraitPlayerBarFrame;
+        if (!class_addMethod(barClass, selector, replacement, method_getTypeEncoding(method))) {
+            method_setImplementation(method, replacement);
+        }
+        os_log(OS_LOG_DEFAULT, "[MaxTube PlayerBar v2] installed frame hook");
+    });
 }
